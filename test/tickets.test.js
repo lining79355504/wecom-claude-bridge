@@ -26,7 +26,7 @@ function harness(t, run = async () => '已处理', store = new TicketStore(':mem
     logger: { error() {}, warn() {} },
     send: async (frame, text) => { sent.push({ frame, text }); },
     createProgress: (frame) => ({
-      push: async (text, options) => { progress.push({ frame, text, options }); }, finish: async (text) => { sent.push({ frame, text }); },
+      push: async (text, options) => { progress.push({ frame, text, options }); }, finish: async (text, heading) => { sent.push({ frame, text: [heading, text].filter(Boolean).join('\n\n') }); },
     }),
     createSession: (options) => {
       const session = {
@@ -74,6 +74,74 @@ test('/verbose 支持多空格、查询和关闭，按聊天隔离且不创建�
   assert.equal(h.store.verbose('group:g'), true);
   assert.equal(h.store.verbose('user:a'), false);
   assert.equal(h.calls.length, 0);
+});
+
+test('/result 可分页读回排队前后两轮的对应答复，且不能跨聊天或工单读取', async (t) => {
+  const gate = deferred();
+  const first = '甲🙂'.repeat(800);
+  const h = harness(t, async (prompt) => {
+    if (prompt.endsWith('第一轮')) { await gate.promise; return first; }
+    return '第二轮结果';
+  });
+  await h.send('/new 第一轮');
+  await h.send('第二轮');
+  gate.resolve();
+  await h.bot.drainPromise;
+  await h.send('/result 1 1');
+  const firstPage = h.sent.at(-1).text;
+  assert.match(firstPage, /第 1\/2 页/);
+  assert.match(firstPage, /下一页：`\/result 1 1 2`/);
+  await h.send('/result 1 1 2');
+  const secondPage = h.sent.at(-1).text;
+  assert.equal(firstPage.split('\n\n')[1] + secondPage.split('\n\n')[1], first);
+  assert.ok(Buffer.byteLength(firstPage) <= 3800 && Buffer.byteLength(secondPage) <= 3800);
+  await h.send('/result 1 2');
+  assert.match(h.sent.at(-1).text, /第二轮结果$/);
+  await h.send('/result 1 1 3');
+  assert.match(h.sent.at(-1).text, /共 2 页/);
+  await h.send('/result 1 1', 'group:b');
+  assert.match(h.sent.at(-1).text, /不属于当前聊天/);
+  h.store.create('user:a', 'a', '同聊天其他工单', '/workspace');
+  await h.send('/result 2 1');
+  assert.match(h.sent.at(-1).text, /没有这次执行/);
+  assert.equal(h.calls.length, 2);
+});
+
+test('/result 兼容已有长答复卡片且不推测早期无记录任务的答案归属', async (t) => {
+  const h = harness(t);
+  const ticket = h.store.create('user:a', 'a', '旧工单', '/workspace');
+  const first = h.store.enqueue(ticket.id, '旧工单的第一轮');
+  const second = h.store.enqueue(ticket.id, '旧工单的第二轮');
+  h.store.db.exec('CREATE TABLE progress_cards (job_id INTEGER, ticket_id INTEGER, answer TEXT)');
+  h.store.db.prepare('INSERT INTO progress_cards VALUES (?, ?, ?)').run(second, ticket.id, '第二轮旧答案');
+  await h.send(`/result ${ticket.id} ${second}`);
+  assert.match(h.sent.at(-1).text, /第二轮旧答案/);
+  await h.send(`/result ${ticket.id} ${first}`);
+  assert.match(h.sent.at(-1).text, /暂无可读取/);
+  assert.equal(h.calls.length, 0);
+});
+
+test('/result process 在执行中分页读取过程，并校验聊天归属', async (t) => {
+  const gate = deferred();
+  const h = harness(t, async () => { await gate.promise; return '完成'; });
+  await h.send('/new 阅读过程');
+  try {
+    await h.send('/result 1 1 process');
+    assert.match(h.sent.at(-1).text, /暂时没有已记录/);
+    h.store.db.exec('CREATE TABLE progress_cards (job_id INTEGER, ticket_id INTEGER, lines TEXT)');
+    const insert = h.store.db.prepare('INSERT INTO progress_cards VALUES (?, ?, ?)');
+    insert.run(1, 1, JSON.stringify(['历史过程']));
+    insert.run(1, 1, JSON.stringify(['甲'.repeat(1400), '末尾步骤']));
+    await h.send('/result 1 1 process');
+    assert.match(h.sent.at(-1).text, /历史过程/);
+    assert.match(h.sent.at(-1).text, /下一页：`\/result 1 1 process 2`/);
+    await h.send('/result 1 1 process 2');
+    assert.match(h.sent.at(-1).text, /末尾步骤/);
+    await h.send('/result 1 1 process', 'user:b');
+    assert.match(h.sent.at(-1).text, /不属于当前聊天/);
+  } finally { gate.resolve(); }
+  await h.bot.drainPromise;
+  assert.equal(h.calls.length, 1);
 });
 
 test('verbose 开关即时影响正在执行的工单，关闭后不再转发说明', async (t) => {
@@ -277,6 +345,23 @@ test('重启保留会话和消息，暂停未完成任务，只有 /resume 才�
   assert.match(h.calls[0].prompt, /原始需求/);
   assert.match(h.calls[2].prompt, /重启后的补充/);
   assert.equal(store.get(ticket.id).status, 'review');
+});
+
+test('续发失败保留已完成的答复和执行状态，下一条工单可继续', async (t) => {
+  const h = harness(t, async () => '已保存的完整结论');
+  const createProgress = h.bot.createProgress;
+  h.bot.createProgress = (frame, ticket, job) => {
+    const stream = createProgress(frame, ticket, job);
+    if (job.id === 1) stream.finish = async () => { throw new Error('续发未收到回执'); };
+    return stream;
+  };
+  await h.send('/new A');
+  await h.send('/new B');
+  await h.bot.drainPromise;
+  assert.equal(h.store.readResult('user:a', 1, 1), '已保存的完整结论');
+  assert.equal(h.store.get(1).status, 'review');
+  assert.equal(h.store.get(2).status, 'review');
+  assert.equal(h.calls.length, 2);
 });
 
 test('失败不会标为待验收，同工单补充暂停，其他工单仍可继续', async (t) => {

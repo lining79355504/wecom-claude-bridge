@@ -12,6 +12,8 @@ import { MediaService } from './media.js';
 import { createMessageHandler } from './incoming.js';
 import { ProgressStream } from './progress.js';
 import { ProgressCards } from './progress-cards.js';
+import { GroupDiscussion } from './group-discussion.js';
+import { discussionTurn } from './discussion-model.js';
 
 const safeLog = (args) => args.map((value) => typeof value === 'string' ? redactSecrets(value)
   : value instanceof Error ? redactSecrets(value.stack || value.message) : value);
@@ -39,16 +41,19 @@ const scheduler = new Scheduler({
   createSession: (options) => new ClaudeSession(options),
   sendChat: sendTo, isChatReady: () => chatReady,
 });
+const discussion = new GroupDiscussion({
+  store, turn: discussionTurn, send: (frame, text) => sendTo(targetOf(frame), text), logger: log,
+});
 const bot = new TicketBot({
   store,
+  discussion,
   config,
   logger: log,
   send: push,
   createProgress: (frame, ticket, job) => new ProgressStream({
-    ticketId: ticket.id, streamId: generateReqId('stream'),
-    reply: (streamId, content, finish, templateCard) => wsClient.replyStreamWithCard(
-      frame, streamId, content, finish, templateCard ? { templateCard } : undefined),
-    fallback: (content) => push(frame, content),
+    ticketId: ticket.id, jobId: job.id, streamId: generateReqId('stream'),
+    reply: (streamId, content, finish) => wsClient.replyStream(frame, streamId, content, finish),
+    fallback: (content) => sendTo(targetOf(frame), content),
     details: progressCards.forRun(ticket, job),
   }),
   createSession: (options) => new ClaudeSession(options),
@@ -87,8 +92,9 @@ async function push(frame, content) {
   }
 }
 
-/** Scheduled delivery must observe send failures so the durable outbox can retry. */
+/** 最终答复与定时推送需要收到每条消息的发送回执。 */
 async function sendTo(target, content) {
+  if (!target) throw new Error('缺少企微推送目标。');
   if (!chatReady) throw new Error('企微长连接尚未认证。');
   await wsClient.sendMessage(target, { msgtype: 'markdown', markdown: { content } });
 }
@@ -149,7 +155,7 @@ async function shutdown() {
   const scheduledShutdown = scheduler.shutdown();
   // SDK 正常退出后关闭数据库；卡住时由下次启动恢复未完成队列。
   const timeout = setTimeout(() => process.exit(0), 10000);
-  await Promise.all([bot.drainPromise, scheduledShutdown]);
+  await Promise.all([bot.drainPromise, scheduledShutdown, discussion.shutdown()]);
   clearTimeout(timeout);
   wsClient.disconnect();
   store.close();

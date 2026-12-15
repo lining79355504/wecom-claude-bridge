@@ -9,3 +9,4 @@ data/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+mitm_mcp_traffic.db*

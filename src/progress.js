@@ -1,4 +1,4 @@
-import { redactSecrets } from './schedule-delivery.js';
+import { redactSecrets, splitMarkdown } from './schedule-delivery.js';
 
 /** 截断后仍为有效 UTF-8，防止中文进度超出企微消息限制。 */
 export function progressPreview(value, limit) {
@@ -30,30 +30,45 @@ export function formatProgressEvent(event, verbose) {
   return null;
 }
 
+const STREAM_BYTES = 20480;
+const openPanel = '<think>';
+const closePanel = '</think>';
+
+// 流式协议把 think 标签当指令解析，模型公开输出中的示例必须作为普通文字处理。
+function escapePanelTags(text) {
+  return text.replace(/<\s*\/?\s*think\b[^<>]*>/gi, (tag) =>
+    '&lt;' + tag.slice(1, -1) + '&gt;');
+}
+
 /** 串行更新同一条流式消息，节流期间的新进度在计时结束后补发。 */
 export class ProgressStream {
-  constructor({ ticketId, streamId, reply, fallback, details, intervalMs = 2000, now = Date.now }) {
-    Object.assign(this, { ticketId, streamId, reply, fallback, details, intervalMs, now });
+  constructor({ ticketId, jobId, streamId, reply, fallback, details, intervalMs = 2000, now = Date.now }) {
+    Object.assign(this, { ticketId, jobId, streamId, reply, fallback, details, intervalMs, now });
     this.lines = [];
+    this.savedProcess = false;
+    this.clippedProcess = false;
     this.closed = false;
     this.started = false;
     this.lastSentAt = 0;
     this.timer = null;
     this.pending = Promise.resolve();
-    this.cardAttempted = false;
   }
 
   async push(line, { collapsed = false } = {}) {
     if (this.closed) return;
-    if (collapsed && this.details) {
-      await this.details.push(line);
-      // 卡片和正文通过同一 stream_id 发送，不主动推送第二条卡片消息。
-      if (!this.cardAttempted && !this.closed) return this.flush();
-      return;
+    if (line) {
+      if (collapsed && this.details) {
+        this.details.push(line);
+        this.savedProcess = true;
+      }
+      const preview = progressPreview(line, collapsed ? 1200 : 600);
+      if (collapsed && preview !== line) this.clippedProcess = true;
+      this.lines.push(preview);
     }
-    if (line) this.lines.push(progressPreview(line, 600));
-    this.lines = this.lines.slice(-8);
-    while (this.lines.length > 1 && Buffer.byteLength(this.lines.join('\n\n')) > 3000) this.lines.shift();
+    while (this.lines.length > 8 || Buffer.byteLength(this.lines.join('\n\n')) > 3000) {
+      this.lines.shift();
+      if (this.savedProcess) this.clippedProcess = true;
+    }
     const delay = this.started ? this.intervalMs - (this.now() - this.lastSentAt) : 0;
     if (delay > 0) {
       if (!this.timer) {
@@ -75,29 +90,38 @@ export class ProgressStream {
     this.lastSentAt = this.now();
     // 真正发送时取最新内容；已完成时跳过尚未发送的中间进度。
     this.pending = this.pending.then(async () => {
-      if (!this.closed) await this.send(`⏳ **工单 #${this.ticketId} 执行中…**\n\n${this.lines.join('\n\n')}`, false);
+      if (!this.closed) await this.send(openPanel + escapePanelTags(this.lines.join('\n\n')), false);
     });
     return this.pending;
   }
 
-  async finish(finalText) {
+  async finish(answer, heading = '') {
     if (this.closed) return;
     this.closed = true;
     clearTimeout(this.timer);
     this.timer = null;
     await this.pending;
-    const displayed = Buffer.byteLength(finalText) > 3800
-      ? progressPreview(finalText, 3650) + '\n\n（结果过长，完整结果已保存在工单记录中。）' : finalText;
-    if (!await this.send(displayed, true)) await this.fallback(displayed);
-    await this.details?.finish();
+
+    const text = escapePanelTags(redactSecrets(answer));
+    const body = heading ? `${heading}\n\n${text}` : text;
+    const answerPreview = progressPreview(`说明：${answer.trim()}`, 1200);
+    const progress = this.lines.filter((line) => line !== answerPreview);
+    if (this.clippedProcess && this.savedProcess) {
+      progress.push(`过程记录：/result ${this.ticketId} ${this.jobId} process`);
+    }
+    const panel = progress.length ? openPanel + escapePanelTags(progress.join('\n\n')) + closePanel + '\n\n' : '';
+    const room = STREAM_BYTES - Buffer.byteLength(panel);
+    const first = Buffer.byteLength(body) <= room ? body : splitMarkdown(body, room)[0];
+    const delivered = await this.send(panel + first, true);
+    const remaining = delivered ? body.slice(first.length) : body;
+    if (remaining) {
+      for (const chunk of splitMarkdown(remaining)) await this.fallback(chunk);
+    }
   }
 
   async send(content, finish) {
     try {
-      const templateCard = !this.cardAttempted ? this.details?.card() : undefined;
-      // 回执失败也不能确定卡片未送达，避免重复附加违反同消息仅一次的限制。
-      if (templateCard) this.cardAttempted = true;
-      await this.reply(this.streamId, content, finish, templateCard);
+      await this.reply(this.streamId, content, finish);
       return true;
     } catch { return false; }
   }

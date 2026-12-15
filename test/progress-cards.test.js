@@ -3,9 +3,19 @@ import { test } from 'node:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { ProgressStream } from '../src/progress.js';
 import { TicketStore } from '../src/tickets.js';
 import { ProgressCards, MAX_TRANSCRIPT_BYTES } from '../src/progress-cards.js';
-import { ProgressStream } from '../src/progress.js';
+
+function oldCardDetails(cards, ticket, job) {
+  return {
+    ...cards.forRun(ticket, job),
+    card: () => {
+      const row = cards.store.db.prepare('SELECT id FROM progress_cards WHERE job_id = ?').get(job.id);
+      return cards.render(cards.get(row.id));
+    },
+  };
+}
 
 function harness(t, chatKey = 'user:a') {
   const store = new TicketStore(':memory:'), sent = [], updated = [];
@@ -19,7 +29,7 @@ function harness(t, chatKey = 'user:a') {
   const ticket = store.create(chatKey, 'a', '检查代码', '/workspace');
   const job = { id: store.enqueue(ticket.id, '检查代码') };
   store.jobState(job.id, 'running');
-  return { store, client, config, cards, ticket, job, sent, updated, details: cards.forRun(ticket, job) };
+  return { store, client, config, cards, ticket, job, sent, updated, details: oldCardDetails(cards, ticket, job) };
 }
 
 function click(card, action = 'expand', user = 'a', chatid) {
@@ -37,22 +47,21 @@ test('过程默认收起且不主动发新消息，点击展开、刷新和收�
   assert.equal(card.card_type, 'button_interaction');
   assert.equal(card.quote_area, undefined);
   assert.doesNotMatch(JSON.stringify(card), /先检查入口|src\/index/);
-  assert.equal(card.button_list[0].text, '展开过程');
+  assert.equal(card.button_list[0].text, '▸');
   assert.equal(await h.cards.handle(click(card)), true);
   let expanded = h.updated.at(-1)[1];
   assert.match(expanded.quote_area.quote_text, /先检查入口[\s\S]*Read: src\/index.js/);
   assert.equal(expanded.task_id, card.task_id);
-  assert.deepEqual(expanded.button_list.map((button) => button.text), ['刷新', '最新', '收起']);
+  assert.deepEqual(expanded.button_list.map((button) => button.text), ['刷新', '最新', '▾']);
   await h.details.push('说明：测试已通过');
   h.store.jobState(h.job.id, 'done');
-  await h.details.finish();
   await h.cards.handle(click(card));
   expanded = h.updated.at(-1)[1];
   assert.match(expanded.quote_area.quote_text, /测试已通过/);
   assert.match(expanded.sub_title_text, /本轮已结束/);
   await h.cards.handle(click(card, 'collapse'));
   assert.equal(h.updated.at(-1)[1].quote_area, undefined);
-  assert.equal(h.updated.at(-1)[1].button_list[0].text, '展开过程');
+  assert.equal(h.updated.at(-1)[1].button_list[0].text, '▸');
   assert.equal(h.sent.length, 0);
 });
 
@@ -68,7 +77,7 @@ test('兼容企微嵌套的 template_card_event 回调结构', async (t) => {
   } };
   assert.equal(await h.cards.handle(frame), true);
   assert.match(h.updated.at(-1)[1].quote_area.quote_text, /嵌套回调/);
-  assert.deepEqual(h.updated.at(-1)[1].button_list.map((button) => button.text), ['刷新', '最新', '收起']);
+  assert.deepEqual(h.updated.at(-1)[1].button_list.map((button) => button.text), ['刷新', '最新', '▾']);
 });
 
 test('群卡片只更新点击者视图，验证白名单、聊天和任务归属', async (t) => {
@@ -100,11 +109,11 @@ test('过程卡片跨重启保留，使用对应轮次的摘要', async (t) => {
   let store = new TicketStore(path), cards = new ProgressCards({ store, ...options });
   const ticket = store.create('user:a', 'a', '任务', root);
   const first = { id: store.enqueue(ticket.id, '第一轮') };
-  const firstDetails = cards.forRun(ticket, first);
+  const firstDetails = oldCardDetails(cards, ticket, first);
   await firstDetails.push('第一轮的过程');
   sent.push(firstDetails.card());
   const second = { id: store.enqueue(ticket.id, '第二轮') };
-  const secondDetails = cards.forRun(ticket, second);
+  const secondDetails = oldCardDetails(cards, ticket, second);
   await secondDetails.push('第二轮的过程');
   sent.push(secondDetails.card());
   store.close();
@@ -115,26 +124,6 @@ test('过程卡片跨重启保留，使用对应轮次的摘要', async (t) => {
   assert.match(updated[0].quote_area.quote_text, /第一轮/);
   assert.doesNotMatch(updated[0].quote_area.quote_text, /第二轮/);
   assert.match(updated[0].sub_title_text, /暂停/);
-});
-
-test('正文、过程卡片和最终结果使用同一流，卡片只附加一次', async (t) => {
-  const h = harness(t), messages = [];
-  const stream = new ProgressStream({ ticketId: h.ticket.id, streamId: 'same-stream', details: h.details,
-    reply: async (id, text, finish, card) => messages.push({ id, text, finish, card }), fallback: async () => {},
-  });
-  await stream.push('开始处理');
-  await stream.push('说明：详细检查步骤', { collapsed: true });
-  await stream.push('工具结果：测试通过', { collapsed: true });
-  h.store.jobState(h.job.id, 'done');
-  await stream.finish('最终结果');
-  assert.ok(messages.every((message) => message.id === 'same-stream'));
-  assert.equal(messages.filter((message) => message.card).length, 1);
-  assert.doesNotMatch(JSON.stringify(messages), /详细检查步骤|工具结果/);
-  assert.equal(messages.at(-1).text, '最终结果');
-  assert.equal(messages.at(-1).finish, true);
-  assert.equal(h.sent.length, 0);
-  await h.cards.handle(click(h.details.card()));
-  assert.match(h.updated[0][1].quote_area.quote_text, /详细检查步骤/);
 });
 
 test('过程分页保留早期和中间输出，翻页、最新与收起无需发送新消息', async (t) => {
@@ -171,4 +160,37 @@ test('256 KiB 上限明确标记截断，卡片更新失败不抛异常', async 
   assert.deepEqual(h.cards.get(row.id).lines, previous);
   h.client.updateTemplateCard = async () => { throw new Error('expired'); };
   assert.equal(await h.cards.handle(click(h.details.card())), true);
+});
+
+test('以前发出的回复卡片仍能查看所属答复和过程', async (t) => {
+  const h = harness(t);
+  await h.details.push('过程摘要');
+  h.store.db.exec('ALTER TABLE progress_cards ADD COLUMN answer TEXT');
+  h.store.db.prepare('UPDATE progress_cards SET answer = ? WHERE job_id = ?').run('这条卡片的答案', h.job.id);
+  const card = h.details.card();
+  await h.cards.handle(click(card));
+  assert.equal(h.updated.at(-1)[1].quote_area.quote_text, '这条卡片的答案');
+  await h.cards.handle(click(card, 'page-0'));
+  assert.equal(h.updated.at(-1)[1].quote_area.quote_text, '过程摘要');
+  await h.cards.handle(click(card, 'collapse'));
+  assert.equal(h.updated.at(-1)[1].quote_area, undefined);
+});
+
+test('原生折叠面板仅预览近期过程，持久化从头保留并在面板内提供查看命令', async (t) => {
+  const h = harness(t), messages = [];
+  const stream = new ProgressStream({ ticketId: h.ticket.id, jobId: h.job.id, streamId: 'run',
+    details: h.cards.forRun(h.ticket, h.job), reply: async (_id, content) => messages.push(content),
+    fallback: assert.fail,
+  });
+  await stream.push('执行中');
+  await stream.push('第一条' + '测'.repeat(1600), { collapsed: true });
+  for (let i = 0; i < 15; i++) await stream.push(`过程 ${i}`, { collapsed: true });
+  await stream.finish('短答复');
+  const [panel, body] = messages.at(-1).split('</think>');
+  assert.match(panel, /过程 14/);
+  assert.doesNotMatch(panel, /第一条/);
+  assert.ok(panel.includes(`/result ${h.ticket.id} ${h.job.id} process`));
+  assert.equal(body, '\n\n短答复');
+  const saved = h.store.db.prepare('SELECT lines FROM progress_cards WHERE job_id = ?').get(h.job.id);
+  assert.deepEqual(JSON.parse(saved.lines), ['第一条' + '测'.repeat(1600), ...Array.from({ length: 15 }, (_, i) => `过程 ${i}`)]);
 });

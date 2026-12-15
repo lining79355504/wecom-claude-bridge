@@ -28,6 +28,10 @@ export function createMessageHandler({ config, bot, send, logger, download = dow
       logger.warn(`拒绝非白名单用户: ${userId}`);
       return send(frame, '⛔ 你不在这个机器人的白名单里，无法使用。');
     }
+    if (body.chattype === 'group' && !body.chatid?.trim()) {
+      logger.warn('忽略缺少群聊 ID 的企微消息');
+      return Promise.resolve();
+    }
     const chatKey = body.chattype === 'group' ? `group:${body.chatid}` : `user:${userId}`;
     // 下载立即开始，不等待聊天队列（短效 URL 五分钟后过期）。
     const prepared = (async () => {

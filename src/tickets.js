@@ -29,6 +29,10 @@ export class TicketStore {
       CREATE TABLE IF NOT EXISTS chat_settings (
         chat_key TEXT PRIMARY KEY, verbose INTEGER NOT NULL DEFAULT 0 CHECK (verbose IN (0, 1))
       );
+      CREATE TABLE IF NOT EXISTS group_agents (
+        id INTEGER PRIMARY KEY, chat_key TEXT NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL,
+        UNIQUE(chat_key, name)
+      );
       CREATE TABLE IF NOT EXISTS messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id INTEGER NOT NULL REFERENCES tickets(id),
         role TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL
@@ -43,6 +47,10 @@ export class TicketStore {
         message_id INTEGER NOT NULL REFERENCES messages(id),
         position INTEGER NOT NULL, data BLOB NOT NULL,
         PRIMARY KEY (message_id, position)
+      );
+      CREATE TABLE IF NOT EXISTS job_results (
+        job_id INTEGER PRIMARY KEY REFERENCES jobs(id),
+        message_id INTEGER NOT NULL REFERENCES messages(id)
       );
     `);
     // 不自动重放重启前的操作。用户 /resume 后才恢复，旧审批一律失效。
@@ -88,6 +96,19 @@ export class TicketStore {
       WHERE s.chat_key = ? AND t.chat_key = ?`).get(chatKey, chatKey);
   }
 
+  groupAgents(chatKey) {
+    return this.db.prepare('SELECT name, role FROM group_agents WHERE chat_key = ? ORDER BY id').all(chatKey);
+  }
+
+  setGroupAgent(chatKey, name, role) {
+    this.db.prepare(`INSERT INTO group_agents (chat_key, name, role) VALUES (?, ?, ?)
+      ON CONFLICT(chat_key, name) DO UPDATE SET role = excluded.role`).run(chatKey, name, role);
+  }
+
+  removeGroupAgent(chatKey, name) {
+    return this.db.prepare('DELETE FROM group_agents WHERE chat_key = ? AND name = ?').run(chatKey, name).changes > 0;
+  }
+
   verbose(chatKey) {
     return this.db.prepare('SELECT verbose FROM chat_settings WHERE chat_key = ?').get(chatKey)?.verbose === 1;
   }
@@ -120,6 +141,36 @@ export class TicketStore {
   addMessage(id, role, content) {
     return Number(this.db.prepare('INSERT INTO messages (ticket_id, role, content, created_at) VALUES (?, ?, ?, ?)')
       .run(id, role, content, Date.now()).lastInsertRowid);
+  }
+
+  saveResult(job, role, content) {
+    this.transaction(() => {
+      const messageId = this.addMessage(job.ticket_id, role, content);
+      this.db.prepare('INSERT OR REPLACE INTO job_results (job_id, message_id) VALUES (?, ?)').run(job.id, messageId);
+    });
+  }
+
+  readResult(chatKey, ticketId, jobId, section = 'answer') {
+    this.require(chatKey, ticketId);
+    const job = this.db.prepare('SELECT id FROM jobs WHERE id = ? AND ticket_id = ?').get(jobId, ticketId);
+    if (!job) throw new Error('该工单没有这次执行记录。');
+    if (section === 'process') {
+      const columns = this.db.prepare('PRAGMA table_info(progress_cards)').all();
+      if (!columns.some((col) => col.name === 'lines')) return '';
+      const runs = this.db.prepare('SELECT lines FROM progress_cards WHERE job_id = ? AND ticket_id = ? ORDER BY rowid')
+        .all(jobId, ticketId);
+      return runs.flatMap((run) => JSON.parse(run.lines)).join('\n\n');
+    }
+    const saved = this.db.prepare(`SELECT m.content FROM job_results r JOIN messages m ON m.id = r.message_id
+      WHERE r.job_id = ? AND m.ticket_id = ?`).get(jobId, ticketId);
+    if (saved) return saved.content;
+    // 旧版长答复卡片也按执行编号存储；排队期间的用户消息顺序不能用来推断答案归属。
+    if (this.db.prepare('PRAGMA table_info(progress_cards)').all().some((col) => col.name === 'answer')) {
+      const old = this.db.prepare('SELECT answer FROM progress_cards WHERE job_id = ? AND ticket_id = ? AND answer IS NOT NULL LIMIT 1')
+        .get(jobId, ticketId);
+      if (old) return old.answer;
+    }
+    throw new Error('这次执行暂无可读取的完整结果。');
   }
 
   history(id, limit = 10) {

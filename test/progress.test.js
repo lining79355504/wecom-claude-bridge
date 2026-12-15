@@ -60,7 +60,7 @@ test('完成时取消节流刷新，进度发送串行且最终消息最后到�
   t.mock.timers.tick(5000);
   await h.stream.push('迟到事件');
   assert.deepEqual(sent.map((item) => item.finish), [false, true]);
-  assert.equal(sent.at(-1).content, '最终结果');
+  assert.match(sent.at(-1).content, /最终结果$/);
 });
 
 test('进度缓冲有界，结束发送失败时使用主动推送', async () => {
@@ -74,34 +74,64 @@ test('进度缓冲有界，结束发送失败时使用主动推送', async () =>
   assert.equal(h.fallback.length, 1);
 });
 
-test('过程刚产生就完成时，折叠卡片仍附加到最终回复且只出现一次', async () => {
-  const messages = [];
-  let hasDetails = false;
-  const card = { task_id: 'card', card_type: 'button_interaction' };
-  const h = harness({ details: {
-    push: async () => { hasDetails = true; }, card: () => hasDetails ? card : undefined, finish: async () => {},
-  }, reply: async (id, content, finish, templateCard) => messages.push({ id, content, finish, templateCard }) });
-  const detail = h.stream.push('执行说明', { collapsed: true });
-  const finish = h.stream.finish('完成');
-  await Promise.all([detail, finish]);
-  assert.equal(messages.length, 1);
-  assert.equal(messages[0].finish, true);
-  assert.deepEqual(messages[0].templateCard, card);
+test('长答复直接在正文显示，执行过程单独收起', async () => {
+  const h = harness();
+  const answer = '折叠中文🙂'.repeat(70) + '末尾标识';
+  await h.stream.push('开始');
+  await h.stream.push('说明：' + answer, { collapsed: true });
+  await h.stream.finish(answer, '**待验收**');
+  assert.match(h.sent[0].content, /^<think>开始$/);
+  const [panel, preview] = h.sent.at(-1).content.split('</think>');
+  assert.equal(panel, '<think>开始');
+  assert.equal(preview, '\n\n**待验收**\n\n' + answer);
 });
 
-test('卡片回执失败不会再次附加，最终回复仍走同一流，超长结果明确截断', async () => {
-  const messages = [];
-  const h = harness({ details: {
-    push: async () => {}, card: () => ({ task_id: 'one-card' }), finish: async () => {},
-  }, reply: async (id, content, finish, card) => {
-    messages.push({ id, content, finish, card });
-    if (card) throw new Error('ack timeout');
+test('多行答案完整显示在正文，正文和进度中的标签作为普通文字', async () => {
+  const h = harness();
+  const answer = '开头</think>\n二\n三\n四\n五\n六\n七<think>';
+  await h.stream.push('工具信息 <THINK>', { collapsed: true });
+  await h.stream.finish(answer);
+  const text = h.sent.at(-1).content;
+  assert.equal(text.match(/<think>/ig).length, 1);
+  assert.equal(text.match(/<\/think>/ig).length, 1);
+  assert.match(text, /工具信息 &lt;THINK&gt;/);
+  assert.equal(text.split('</think>')[1], '\n\n开头&lt;/think&gt;\n二\n三\n四\n五\n六\n七&lt;think&gt;');
+  const short = harness();
+  await short.stream.push('处理请求');
+  await short.stream.finish('短答案', '状态');
+  assert.match(short.sent.at(-1).content, /<\/think>\n\n状态\n\n短答案$/);
+});
+
+test('超长答复按 UTF-8 字节在正文和续文中无损拼接，流式不可用则主动发送全文', async () => {
+  const answer = '📋正文\r\n' + '```js\nlet photo = "中🙂";\n```\n'.repeat(1100) + '结束👩‍💻';
+  const body = '工单 #1\n\n' + answer;
+  for (const offline of [false, true]) {
+    let final;
+    const h = harness({ jobId: 7, reply: async (_id, content, finish) => {
+      if (finish) {
+        final = content;
+        if (offline) throw new Error('offline');
+      }
+    } });
+    await h.stream.push('检查代码');
+    await h.stream.finish(answer, '工单 #1');
+    const [panel, first] = final.split('</think>\n\n');
+    assert.equal(panel, '<think>检查代码');
+    assert.ok(Buffer.byteLength(final) <= 20480);
+    assert.ok(h.fallback.length > 1);
+    assert.ok(h.fallback.every((part) => Buffer.byteLength(part) <= 3800 && part.isWellFormed()));
+    assert.equal((offline ? '' : first) + h.fallback.join(''), body);
+  }
+});
+
+test('平台拒绝某一段后向调用方报告失败，重复结束不会重发已送达的内容', async () => {
+  let attempts = 0;
+  const h = harness({ fallback: async () => {
+    if (++attempts === 2) throw new Error('平台限流');
   } });
-  await h.stream.push('开始');
-  await h.stream.finish('中文🙂'.repeat(1500));
-  assert.equal(messages.filter((item) => item.card).length, 1);
-  assert.equal(messages[0].id, messages[1].id);
-  assert.ok(Buffer.byteLength(messages[1].content) <= 3800);
-  assert.match(messages[1].content, /结果过长/);
-  assert.equal(h.fallback.length, 0);
+  const answer = '测试'.repeat(6000);
+  await assert.rejects(h.stream.finish(answer), /平台限流/);
+  await h.stream.finish(answer);
+  assert.equal(attempts, 2);
+  assert.equal(h.sent.length, 1);
 });
