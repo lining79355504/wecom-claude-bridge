@@ -52,6 +52,9 @@ export class TicketStore {
         job_id INTEGER PRIMARY KEY REFERENCES jobs(id),
         message_id INTEGER NOT NULL REFERENCES messages(id)
       );
+      CREATE TABLE IF NOT EXISTS message_quote_files (
+        message_id INTEGER PRIMARY KEY REFERENCES messages(id), filename TEXT NOT NULL, data BLOB NOT NULL
+      );
     `);
     // 不自动重放重启前的操作。用户 /resume 后才恢复，旧审批一律失效。
     this.transaction(() => {
@@ -144,9 +147,21 @@ export class TicketStore {
   }
 
   saveResult(job, role, content) {
-    this.transaction(() => {
-      const messageId = this.addMessage(job.ticket_id, role, content);
-      this.db.prepare('INSERT OR REPLACE INTO job_results (job_id, message_id) VALUES (?, ?)').run(job.id, messageId);
+    this.transaction(() => this.recordResult(job, role, content));
+  }
+
+  recordResult(job, role, content) {
+    const messageId = this.addMessage(job.ticket_id, role, content);
+    this.db.prepare('INSERT OR REPLACE INTO job_results (job_id, message_id) VALUES (?, ?)').run(job.id, messageId);
+  }
+
+  interruptJob(job, reason) {
+    return this.transaction(() => {
+      const updated = this.db.prepare("UPDATE jobs SET state = 'cancelled' WHERE id = ? AND state = 'running'").run(job.id);
+      if (!updated.changes) return false;
+      this.recordResult(job, 'system', reason);
+      this.setStatus(job.ticket_id, this.pending(job.ticket_id).length ? 'queued' : 'stopped');
+      return true;
     });
   }
 
@@ -182,11 +197,13 @@ export class TicketStore {
       .get(id)?.content;
   }
 
-  enqueue(id, content, images = []) {
+  enqueue(id, content, images = [], quotedFile) {
     return this.transaction(() => {
       const messageId = this.addMessage(id, 'user', content);
       const insertImage = this.db.prepare('INSERT INTO message_images (message_id, position, data) VALUES (?, ?, ?)');
       images.forEach((image, index) => insertImage.run(messageId, index, image.buffer));
+      if (quotedFile) this.db.prepare('INSERT INTO message_quote_files (message_id, filename, data) VALUES (?, ?, ?)')
+        .run(messageId, quotedFile.filename, quotedFile.buffer);
       const jobId = Number(this.db.prepare('INSERT INTO jobs (ticket_id, message_id) VALUES (?, ?)').run(id, messageId).lastInsertRowid);
       if (!['running', 'approval'].includes(this.get(id).status)) this.setStatus(id, 'queued');
       return jobId;
@@ -196,6 +213,10 @@ export class TicketStore {
   images(messageId) {
     return this.db.prepare('SELECT data FROM message_images WHERE message_id = ? ORDER BY position').all(messageId)
       .map((row) => ({ buffer: Buffer.from(row.data) }));
+  }
+
+  quotedFile(messageId) {
+    return this.db.prepare('SELECT filename, data AS buffer FROM message_quote_files WHERE message_id = ?').get(messageId);
   }
 
   nextJob() {

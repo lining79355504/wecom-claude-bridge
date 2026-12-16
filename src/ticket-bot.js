@@ -4,22 +4,10 @@ import { isInside } from './guard.js';
 import { STATUS } from './tickets.js';
 import { formatProgressEvent } from './progress.js';
 import { redactSecrets, splitMarkdown } from './schedule-delivery.js';
+import { routeMessage } from './incoming.js';
 
-const approvalReply = /^(?:y|yes|n|no|同意|拒绝)(?:\s|$)/i;
+const interruptReason = '用户通过 /esc 中断了本轮执行。';
 const label = (ticket) => `#${ticket.id} ${ticket.title}`;
-const groupCommands = new Map([
-  ['定义角色', '/agent set'], ['查看角色', '/agent list'], ['移除角色', '/agent remove'],
-  ['开始讨论', '/discuss'], ['停止讨论', '/discuss stop'],
-]);
-
-// 有的群回调在命令前保留了用户从成员列表插入的 @机器人。
-function groupCommand(text) {
-  const withoutMention = text.replace(/^@(?:[^@\n\u2005]+\u2005|[^\s@]+\s+)/u, '').trimStart();
-  if (/^\/(?:agent|discuss)(?:\s|$)/.test(withoutMention)) return withoutMention;
-  const word = withoutMention.split(/\s+/, 1)[0];
-  const command = groupCommands.get(word);
-  return command ? command + withoutMention.slice(word.length) : text;
-}
 
 /** 消息路由和串行执行器，传输层与 Claude SDK 可替换，便于离线测试。 */
 export class TicketBot {
@@ -33,12 +21,13 @@ export class TicketBot {
     this.shuttingDown = false;
   }
 
-  async handle({ chatKey, userId, text, frame, images = [] }) {
+  async handle({ chatKey, userId, text, frame, images = [], quote, quotedFile, mixedText,
+    route = routeMessage(chatKey, text, images.length) }) {
     try {
       if (this.shuttingDown) return;
-      if (chatKey.startsWith('group:')) text = groupCommand(text);
-      if (text.startsWith('/')) return await this.command(chatKey, userId, text, frame, images);
-      if (!images.length && approvalReply.test(text)) {
+      text = route.text;
+      if (route.kind === 'command') return await this.command(chatKey, userId, text, frame, images);
+      if (route.kind === 'approval') {
         const result = this.approvals.settleByReply(chatKey, text);
         const pending = this.approvals.getPending(chatKey);
         await this.send(frame, result === 'approved' ? '✅ 已同意，继续执行。'
@@ -47,11 +36,14 @@ export class TicketBot {
               : '当前没有待审批操作，该回复未执行。');
         return;
       }
+      if (!text && !quote && !images.length) throw new Error('用法：/new 需求描述');
+      text ||= quote ? '请分析引用的消息。' : '请分析收到的图片。';
       let ticket = this.store.current(chatKey);
-      if (!ticket || ticket.status === 'closed') {
+      if (route.kind === 'new' || !ticket || ticket.status === 'closed') {
         ticket = this.store.create(chatKey, userId, text, this.config.workspace);
       }
-      await this.submit(ticket, text, frame, images);
+      if (quote) text = `【本次消息】\n${mixedText || text}\n\n【企微引用消息】\n${quote}`;
+      await this.submit(ticket, text, frame, images, quotedFile);
     } catch (error) {
       this.logger.error('工单消息处理失败', error);
       await this.send(frame, `❌ ${error.message}`);
@@ -72,13 +64,27 @@ export class TicketBot {
     if (this.discussion && /^\/(?:agent|discuss)(?:\s|$)/.test(text)) {
       return this.discussion.handle({ chatKey, text, frame, images });
     }
-    if (images.length && !/^\/new(?:\s|$)/.test(text)) throw new Error('带图片的命令仅支持 /new 需求；也可以直接发送图片或图文作为当前工单补充。');
+    if (images.length) throw new Error('带图片的命令仅支持 /new 需求；也可以直接发送图片或图文作为当前工单补充。');
     if (/^\/schedule(?:\s|$)/.test(text)) {
       if (!this.scheduler) throw new Error('定时服务尚未启用。');
       return this.scheduler.handle({ chatKey, userId, text: text.slice('/schedule'.length), frame, reply: this.send });
     }
     const [command, ...parts] = text.slice(1).split(/\s+/);
     const arg = parts.join(' ').trim();
+    if (command === 'esc') {
+      if (arg) throw new Error('请单独发送 /esc 打断工单的本轮执行。');
+      const active = this.active;
+      if (active?.ticket.chat_key === chatKey) {
+        if (active.cancelReason) return this.send(frame, `工单 #${active.ticket.id} 正在停止本轮执行。`);
+        if (this.store.interruptJob(active.job, interruptReason)) {
+          active.cancelReason = 'esc';
+          this.approvals.cancel(chatKey, interruptReason);
+          active.session.abort();
+          return this.send(frame, `已请求中断工单 #${active.ticket.id} 的本轮执行，排队消息将在本轮退出后按顺序处理。`);
+        }
+      }
+      return this.send(frame, '本聊天当前没有正在执行的工单。');
+    }
     if (command === 'result') {
       const match = /^(\d+) (\d+)(?: (process))?(?: (\d+))?$/.exec(arg);
       const numbers = match && [match[1], match[2], match[4] ?? '1'].map(Number);
@@ -104,12 +110,6 @@ export class TicketBot {
         ? '详细进度：已开启。可点回复中的小箭头查看近期执行说明、工具调用和文本结果。对后续输出立即生效，重启后保留。'
         : '详细进度：已关闭。保留简短工具进度和最终结果。发送 /verbose on 开启。');
     }
-    if (command === 'new') {
-      if (!arg && !images.length) throw new Error('用法：/new 需求描述');
-      const request = arg || '请分析收到的图片。';
-      const ticket = this.store.create(chatKey, userId, request, this.config.workspace);
-      return this.submit(ticket, request, frame, images);
-    }
     if (command === 'list') {
       const current = this.store.current(chatKey);
       const rows = this.store.list(chatKey);
@@ -131,6 +131,7 @@ export class TicketBot {
         '`/history [编号]` 查看最近 10 条记录',
         '`/result 工单编号 执行编号 [页码]` 阅读完整答复',
         '`/result 工单编号 执行编号 process [页码]` 阅读已记录的详细过程',
+        '`/esc` 打断本聊天工单的本轮执行，保留上下文和排队消息',
         '`/stop [编号]` 中止执行并取消该工单排队消息（默认停止本聊天正在执行的工单）',
         '`/resume [编号]` 恢复重启前任务或继续处理',
         '`/close [编号]` 验收并关闭',
@@ -139,6 +140,7 @@ export class TicketBot {
         '`/schedule help` 定时执行 Claude 任务，推送到当前聊天或群 Webhook',
         '',
         '普通消息归入当前工单；忙时补充需求会排队。所有工单串行执行。',
+        '可引用一条企微消息再提问。支持原文、语音转写、图片、图文和文件（单个 20 MiB）。',
         '支持图片和图文（每条最多 4 张，单张 5 MiB）；可要求识图、修改图片或把本地 PNG/JPEG 发回聊天（单张 2 MiB）。',
         '可要求把本地文件发回聊天（单个不超过 20 MiB，保留文件名）；目录请先打包。',
         `权限模式：${this.config.permissionMode}。审批请回复提示中的完整编号。`,
@@ -178,7 +180,7 @@ export class TicketBot {
       if (ticket.status === 'closed') throw new Error('工单已关闭。');
       for (const job of this.store.cancelQueued(ticket.id)) this.frames.delete(job.id);
       if (this.active?.ticket.id === ticket.id) {
-        this.active.cancelled = true;
+        this.active.cancelReason ??= 'stop';
         this.approvals.cancel(chatKey, '用户中止工单');
         this.active.session.abort();
       }
@@ -218,17 +220,17 @@ export class TicketBot {
     }
   }
 
-  async submit(ticket, text, frame, images = []) {
+  async submit(ticket, text, frame, images = [], quotedFile) {
     if (images.length) text += `\n\n[附带 ${images.length} 张图片]`;
     if (this.store.pending(ticket.id).some((j) => j.state === 'paused')) {
       // 保持先后顺序：重启前的消息未经 /resume，不允许新消息越过它们执行。
-      const jobId = this.store.enqueue(ticket.id, text, images);
+      const jobId = this.store.enqueue(ticket.id, text, images, quotedFile);
       this.store.jobState(jobId, 'paused');
       this.store.setStatus(ticket.id, 'stopped');
       await this.send(frame, `工单 #${ticket.id} 的补充已保存。该工单在重启后暂停，请 /resume ${ticket.id} 继续。`);
       return;
     }
-    const jobId = this.store.enqueue(ticket.id, text, images);
+    const jobId = this.store.enqueue(ticket.id, text, images, quotedFile);
     this.frames.set(jobId, frame);
     if (!this.store.verbose(ticket.chat_key) || this.draining) {
       await this.send(frame, `📋 **${label(ticket)}**\n需求已保存，${this.draining ? '已排队，当前操作结束后处理' : '准备执行'}。`);
@@ -263,12 +265,12 @@ export class TicketBot {
         continue;
       }
       const session = this.getSession(ticket);
-      const active = { ticket, session, job, cancelled: false };
+      const active = { ticket, session, job, cancelReason: null };
       this.active = active;
       session.currentFrame = frame;
       const progress = this.createProgress(frame, ticket, job);
       session.onEvent = (event) => {
-        if (active.cancelled || this.shuttingDown) return;
+        if (active.cancelReason || this.shuttingDown) return;
         const verbose = this.store.verbose(ticket.chat_key);
         const line = formatProgressEvent(event, verbose);
         if (line) void progress.push(line, { collapsed: verbose }).catch(() => this.logger.warn('进度更新失败'));
@@ -280,7 +282,7 @@ export class TicketBot {
           throw new Error('工单工作目录不在当前允许目录内，请调整 CLAUDE_ALLOWED_PATHS 后重试。');
         }
         await progress.push(`工单 #${ticket.id} 开始处理…`);
-        if (active.cancelled || this.shuttingDown) throw new Error('任务已中止');
+        if (active.cancelReason || this.shuttingDown) throw new Error('任务已中止');
         const initial = this.store.initialRequest(ticket.id);
         const preface = session.sessionId ? '' : `当前工单：${label(ticket)}\n`
           + (initial && initial !== job.content ? `最初需求：${initial}\n` : '') + '\n';
@@ -288,9 +290,17 @@ export class TicketBot {
         const storedImages = this.store.images(job.message_id);
         if (storedImages.length && !this.imageService) throw new Error('图片处理服务尚未启用。');
         const images = storedImages.length ? await this.imageService.prepareInput(ticket, storedImages) : [];
-        if (active.cancelled || this.shuttingDown) throw new Error('任务已中止');
-        const answer = await session.run(preface + recovery + job.content, images);
-        if (active.cancelled || this.shuttingDown) throw new Error('任务已中止');
+        if (active.cancelReason || this.shuttingDown) throw new Error('任务已中止');
+        let prompt = preface + recovery + job.content;
+        const file = this.store.quotedFile(job.message_id);
+        if (file) {
+          if (!this.fileService) throw new Error('引用文件处理服务尚未启用。');
+          const path = await this.fileService.prepareQuotedFile(ticket, file);
+          prompt += '\n\n引用文件的本地副本（可按需读取）：' + JSON.stringify(path);
+          if (active.cancelReason || this.shuttingDown) throw new Error('任务已中止');
+        }
+        const answer = await session.run(prompt, images);
+        if (active.cancelReason || this.shuttingDown) throw new Error('任务已中止');
         this.store.saveResult(job, 'assistant', answer || '（没有输出）');
         this.store.jobState(job.id, session.lastRunSucceeded === false ? 'failed' : 'done');
         this.store.setStatus(ticket.id, session.lastRunSucceeded === false ? 'failed' : 'review');
@@ -300,11 +310,15 @@ export class TicketBot {
           + (session.lastRunSucceeded === false ? `\n\n可用 /resume ${ticket.id} 继续处理。` : '');
         await this.deliverResult(progress, job, result, `**工单 #${ticket.id} · ${STATUS[this.store.get(ticket.id).status]}**`);
       } catch (error) {
-        this.store.jobState(job.id, this.shuttingDown ? 'paused' : active.cancelled ? 'cancelled' : 'failed');
-        this.store.setStatus(ticket.id, this.shuttingDown || active.cancelled ? 'stopped' : 'failed');
+        if (active.cancelReason === 'esc') {
+          await this.deliverResult(progress, job, `**工单 #${ticket.id}**\n${interruptReason}`);
+          continue;
+        }
+        this.store.jobState(job.id, this.shuttingDown ? 'paused' : active.cancelReason ? 'cancelled' : 'failed');
+        this.store.setStatus(ticket.id, this.shuttingDown || active.cancelReason ? 'stopped' : 'failed');
         this.pauseRemaining(ticket.id);
         this.store.saveResult(job, 'system', error.message);
-        await this.deliverResult(progress, job, `**工单 #${ticket.id}**\n${active.cancelled ? '🛑 已停止。' : `❌ ${error.message}`}`
+        await this.deliverResult(progress, job, `**工单 #${ticket.id}**\n${active.cancelReason ? '🛑 已停止。' : `❌ ${error.message}`}`
           + `\n可用 /resume ${ticket.id} 继续处理。`);
       } finally {
         this.approvals.cancel(ticket.chat_key, '本轮执行已结束');
@@ -341,11 +355,11 @@ export class TicketBot {
         onDenied: (reason) => this.send(session.currentFrame, `🚫 工单 #${ticket.id} 已拦截：${reason}`),
         canUseTool: (name, input, opts) => this.permission(ticket, session.currentFrame, name, input, opts),
         sendImage: this.imageService ? (path, options) => {
-          if (this.active?.session !== session || this.active.cancelled || this.shuttingDown) throw new Error('工单已停止，不能发送图片。');
+          if (this.active?.session !== session || this.active.cancelReason || this.shuttingDown) throw new Error('工单已停止，不能发送图片。');
           return this.imageService.sendImage(session.currentFrame, ticket, path, options);
         } : undefined,
         sendFile: this.fileService ? (path, options) => {
-          if (this.active?.session !== session || this.active.cancelled || this.shuttingDown) throw new Error('工单已停止，不能发送文件。');
+          if (this.active?.session !== session || this.active.cancelReason || this.shuttingDown) throw new Error('工单已停止，不能发送文件。');
           return this.fileService.sendFile(session.currentFrame, ticket, path, options);
         } : undefined,
         logger: this.logger,
@@ -356,7 +370,8 @@ export class TicketBot {
   }
 
   async permission(ticket, frame, name, input, opts) {
-    if (opts?.signal?.aborted || this.active?.cancelled || this.shuttingDown) {
+    const active = this.active;
+    if (opts?.signal?.aborted || active?.cancelReason || this.shuttingDown) {
       return { behavior: 'deny', message: '任务已中止' };
     }
     if (this.config.permissionMode !== 'auto' && (this.config.readOnlyTools.includes(name)
@@ -378,7 +393,7 @@ export class TicketBot {
       }));
       const decision = await promise;
       this.store.addMessage(ticket.id, 'system', `审批 ${id} ${name}：${decision.reason}`);
-      if (!this.active?.cancelled && !this.shuttingDown) this.store.setStatus(ticket.id, 'running');
+      if (active === this.active && !active?.cancelReason && !this.shuttingDown) this.store.setStatus(ticket.id, 'running');
       return decision.allowed ? { behavior: 'allow', updatedInput: input }
         : { behavior: 'deny', message: decision.reason };
     } finally {

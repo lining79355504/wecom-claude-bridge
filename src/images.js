@@ -1,7 +1,6 @@
-import { decryptFile } from '@wecom/aibot-node-sdk';
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
-import { basename, join, resolve } from 'node:path';
-import { MediaService } from './media.js';
+import { writeFile } from 'node:fs/promises';
+import { basename, join } from 'node:path';
+import { downloadMedia, MediaService } from './media.js';
 
 export const MAX_INPUT_IMAGE_BYTES = 5 * 1024 * 1024;
 export const MAX_OUTPUT_IMAGE_BYTES = 2 * 1024 * 1024;
@@ -18,47 +17,17 @@ export function inspectImage(buffer, limit = MAX_INPUT_IMAGE_BYTES) {
   throw new Error('不支持的图片格式，请使用 PNG、JPEG、GIF 或 WebP。');
 }
 
-/** 不记录短效下载链接或 AES 密钥；在解密前限制网络响应大小。 */
 export async function downloadImage(image, { fetchImpl = fetch } = {}) {
-  let url;
-  try { url = new URL(image?.url); } catch { throw new Error('图片下载地址无效，请重新发送。'); }
-  if (url.protocol !== 'https:' || url.username || url.password) throw new Error('图片下载地址必须是 HTTPS。');
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 30000);
-  const encryptedLimit = MAX_INPUT_IMAGE_BYTES + 1024;
-  try {
-    const response = await fetchImpl(url, { redirect: 'error', signal: controller.signal });
-    if (!response.ok || !response.body) throw new Error('download failed');
-    if (Number(response.headers.get('content-length')) > encryptedLimit) throw new Error('too large');
-    const chunks = [];
-    let size = 0;
-    for await (const chunk of response.body) {
-      size += chunk.length;
-      if (size > encryptedLimit) throw new Error('too large');
-      chunks.push(chunk);
-    }
-    const raw = Buffer.concat(chunks);
-    const buffer = image.aeskey ? decryptFile(raw, image.aeskey) : raw;
-    return { buffer, ...inspectImage(buffer) };
-  } catch {
-    throw new Error('图片下载、解密或格式校验失败（单张上限 5 MiB），请重新发送 PNG、JPEG、GIF 或 WebP 图片。');
-  } finally {
-    clearTimeout(timer);
-    controller.abort();
-  }
+  const { buffer } = await downloadMedia(image, '图片', MAX_INPUT_IMAGE_BYTES, fetchImpl);
+  try { return { buffer, ...inspectImage(buffer) }; }
+  catch { throw new Error('图片下载、解密或格式校验失败，请重新发送 PNG、JPEG、GIF 或 WebP 图片。'); }
 }
 
 export class ImageService extends MediaService {
   /** SQLite 保存原图；每次执行为本地编辑工具提供独立副本。 */
   async prepareInput(ticket, images) {
     if (!images.length) return [];
-    // 保留工作目录的路径写法，使本地副本也能通过现有工具的词法目录围栏。
-    const workspace = resolve(ticket.workspace);
-    await this.checkedPath(workspace);
-    const root = join(workspace, '.wecom-bridge-media');
-    await mkdir(root, { recursive: true, mode: 0o700 });
-    await this.checkedPath(root);
-    const directory = await mkdtemp(join(root, `ticket-${ticket.id}-`));
+    const directory = await this.inputDirectory(ticket);
     return Promise.all(images.map(async (image, index) => {
       const buffer = Buffer.from(image.buffer);
       const { mediaType, extension } = inspectImage(buffer);

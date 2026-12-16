@@ -318,6 +318,71 @@ test('停止必须等旧运行退出才启动下一工单，关闭和重置不�
   assert.equal(h.store.current('user:a').id, 3);
 });
 
+test('/esc 打断本群正在审批的一轮，保留会话并按提交顺序继续排队消息', async (t) => {
+  const group = 'group:g';
+  const exit = deferred();
+  let decision;
+  const h = harness(t, async (prompt, session) => {
+    if (prompt.endsWith('第一轮')) {
+      decision = await session.canUseTool('Bash', { command: 'npm test' }, {});
+      await exit.promise;
+      return '迟到的结果';
+    }
+    return '完成';
+  });
+  try {
+    await h.send('/new 第一轮', group);
+    const approval = h.bot.approvals.getPending(group);
+    await h.send('第二轮', group);
+    await h.send('/new 另一个工单', group);
+    await h.send('/esc', 'user:b');
+    assert.match(h.sent.at(-1).text, /没有正在执行的工单/);
+    assert.equal(h.store.current('user:b'), undefined);
+    assert.equal(h.sessions[0].aborted, false);
+    assert.equal(h.bot.approvals.getPending(group).id, approval.id);
+
+    await h.send('@小助手\u2005/esc', group);
+    assert.equal(h.sessions[0].aborted, true);
+    assert.equal(decision.behavior, 'deny');
+    assert.equal(h.bot.approvals.hasPending(group), false);
+    assert.equal(h.store.current(group).id, 2);
+    assert.deepEqual(h.store.pending(1).map((job) => job.state), ['queued']);
+    await h.send('/esc', group);
+    assert.match(h.sent.at(-1).text, /正在停止/);
+    assert.equal(h.calls.length, 1);
+  } finally { exit.resolve(); }
+  await h.bot.drainPromise;
+  assert.equal(h.calls.length, 3);
+  assert.equal(h.calls[1].prompt, '第二轮');
+  assert.equal(h.calls[1].session, h.calls[0].session);
+  assert.match(h.calls[2].prompt, /另一个工单$/);
+  assert.match(h.store.readResult(group, 1, 1), /中断/);
+  assert.equal(h.store.readResult(group, 1, 2), '完成');
+  assert.equal(h.store.get(1).status, 'review');
+});
+
+test('/esc 在答复投递期间保留已完成的结果，空闲时也不改变工单', async (t) => {
+  const h = harness(t);
+  const delivering = deferred();
+  const delivered = deferred();
+  h.bot.createProgress = () => ({
+    push: async () => {},
+    finish: async () => { delivering.resolve(); await delivered.promise; },
+  });
+  await h.send('/new 检查结果');
+  await delivering.promise;
+  try {
+    await h.send('/esc');
+    assert.match(h.sent.at(-1).text, /没有正在执行的工单/);
+    assert.equal(h.sessions[0].aborted, false);
+  } finally { delivered.resolve(); }
+  await h.bot.drainPromise;
+  await h.send('/esc');
+  assert.equal(h.store.readResult('user:a', 1, 1), '已处理');
+  assert.equal(h.store.get(1).status, 'review');
+  assert.equal(h.calls.length, 1);
+});
+
 test('重启保留会话和消息，暂停未完成任务，只有 /resume 才恢复', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'ticket-recovery-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
